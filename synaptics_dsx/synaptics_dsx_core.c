@@ -632,30 +632,88 @@ static int synaptics_rmi4_f11_abs_report(struct synaptics_rmi4_data *rmi4_data,
 				x = rmi4_data->sensor_max_x - x;
 			if (rmi4_data->hw_if->board_data->y_flip)
 				y = rmi4_data->sensor_max_y - y;
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_POSITION_X, x);
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_POSITION_Y, y);
+
+			/* Clamp coordinates to valid range after flip operations */
+			if (x < 0)
+				x = 0;
+			else if (x > rmi4_data->sensor_max_x)
+				x = rmi4_data->sensor_max_x;
+			if (y < 0)
+				y = 0;
+			else if (y > rmi4_data->sensor_max_y)
+				y = rmi4_data->sensor_max_y;
+
+			/*
+			 * Trembling tolerance filtering for F11:
+			 * Only report if movement exceeds threshold or new touch.
+			 */
+			if (finger < F12_FINGERS_TO_SUPPORT) {
+				struct synaptics_finger_state *fstate = &rmi4_data->finger_state[finger];
+				int dx, dy, distance_sq;
+				int tolerance;
+				bool should_report = true;
+
+				if (!fstate->is_down) {
+					fstate->is_down = true;
+					fstate->last_x = x;
+					fstate->last_y = y;
+					fstate->down_time = jiffies;
+				} else {
+					unsigned long time_down_ms = jiffies_to_msecs(jiffies - fstate->down_time);
+
+					dx = x - fstate->last_x;
+					dy = y - fstate->last_y;
+					distance_sq = dx * dx + dy * dy;
+
+					if (time_down_ms > 500)
+						tolerance = TREMBLING_TOLERANCE_MAX;
+					else if (time_down_ms > 200)
+						tolerance = TREMBLING_TOLERANCE_HIGH_PRESSURE;
+					else if (time_down_ms > 100)
+						tolerance = TREMBLING_TOLERANCE_MED_PRESSURE;
+					else
+						tolerance = TREMBLING_TOLERANCE_LOW_PRESSURE;
+
+					if (distance_sq < tolerance * tolerance) {
+						should_report = false;
+					} else {
+						fstate->last_x = x;
+						fstate->last_y = y;
+					}
+				}
+
+				if (should_report) {
+					input_report_abs(rmi4_data->input_dev,
+							ABS_MT_POSITION_X, x);
+					input_report_abs(rmi4_data->input_dev,
+							ABS_MT_POSITION_Y, y);
 #ifdef REPORT_2D_W
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_TOUCH_MAJOR, max(wx, wy));
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_TOUCH_MINOR, min(wx, wy));
+					input_report_abs(rmi4_data->input_dev,
+							ABS_MT_TOUCH_MAJOR, max(wx, wy));
+					input_report_abs(rmi4_data->input_dev,
+							ABS_MT_TOUCH_MINOR, min(wx, wy));
 #endif
 #ifdef REPORT_2D_Z
-			/* report 0xf9 (MAX_Z-6) for edge and 0x00 - 0xf6 (MAX_Z-9) for the reset */
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_PRESSURE, z);
+					input_report_abs(rmi4_data->input_dev,
+							ABS_MT_PRESSURE, z);
 #endif
+				}
+			}
 
 			input_report_key(rmi4_data->input_dev,
 					BTN_TOUCH, 1);
 
-			input_sync(rmi4_data->input_dev);
-
 			touch_count++;
+		} else {
+			/* Finger released - reset state */
+			if (finger < F12_FINGERS_TO_SUPPORT)
+				rmi4_data->finger_state[finger].is_down = false;
 		}
 	}
+
+	/* Sync all touch events at once */
+	if (touch_count > 0)
+		input_sync(rmi4_data->input_dev);
 
 	if (touch_count == 0) {
 		input_report_key(rmi4_data->input_dev,
@@ -834,27 +892,87 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 			if (rmi4_data->hw_if->board_data->y_flip)
 				y = rmi4_data->sensor_max_y - y;
 
-			dev_dbg(rmi4_data->pdev->dev.parent, "%s: finger=%d x=%d y=%d ma=%d mi=%d\n",
-					__func__, finger, x, y, max(wx, wy), min(wx, wy));
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_POSITION_X, x);
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_POSITION_Y, y);
+			/* Clamp coordinates to valid range after flip operations */
+			if (x < 0)
+				x = 0;
+			else if (x > rmi4_data->sensor_max_x)
+				x = rmi4_data->sensor_max_x;
+			if (y < 0)
+				y = 0;
+			else if (y > rmi4_data->sensor_max_y)
+				y = rmi4_data->sensor_max_y;
+
+			/*
+			 * Trembling tolerance filtering:
+			 * Only report new coordinates if movement exceeds threshold,
+			 * or if this is a new touch down event.
+			 */
+			if (finger < F12_FINGERS_TO_SUPPORT) {
+				struct synaptics_finger_state *fstate = &rmi4_data->finger_state[finger];
+				int dx, dy, distance_sq;
+				int tolerance;
+				bool should_report = true;
+
+				if (!fstate->is_down) {
+					/* New touch - always report and record initial position */
+					fstate->is_down = true;
+					fstate->last_x = x;
+					fstate->last_y = y;
+					fstate->down_time = jiffies;
+				} else {
+					/* Existing touch - check if movement exceeds threshold */
+					unsigned long time_down_ms = jiffies_to_msecs(jiffies - fstate->down_time);
+
+					dx = x - fstate->last_x;
+					dy = y - fstate->last_y;
+					distance_sq = dx * dx + dy * dy;
+
+					/*
+					 * Calculate tolerance based on time held down.
+					 * Longer holds = higher tolerance to filter trembling.
+					 * This helps distinguish press-and-hold from intentional drag.
+					 */
+					if (time_down_ms > 500)
+						tolerance = TREMBLING_TOLERANCE_MAX;
+					else if (time_down_ms > 200)
+						tolerance = TREMBLING_TOLERANCE_HIGH_PRESSURE;
+					else if (time_down_ms > 100)
+						tolerance = TREMBLING_TOLERANCE_MED_PRESSURE;
+					else
+						tolerance = TREMBLING_TOLERANCE_LOW_PRESSURE;
+
+					/* Only report if movement exceeds tolerance (compare squared values) */
+					if (distance_sq < tolerance * tolerance) {
+						should_report = false;
+					} else {
+						/* Movement is intentional - update last position */
+						fstate->last_x = x;
+						fstate->last_y = y;
+					}
+				}
+
+				if (should_report) {
+					dev_dbg(rmi4_data->pdev->dev.parent, "%s: finger=%d x=%d y=%d ma=%d mi=%d\n",
+							__func__, finger, x, y, max(wx, wy), min(wx, wy));
+					input_report_abs(rmi4_data->input_dev,
+							ABS_MT_POSITION_X, x);
+					input_report_abs(rmi4_data->input_dev,
+							ABS_MT_POSITION_Y, y);
 #ifdef REPORT_2D_W
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_TOUCH_MAJOR, max(wx, wy));
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_TOUCH_MINOR, min(wx, wy));
+					input_report_abs(rmi4_data->input_dev,
+							ABS_MT_TOUCH_MAJOR, max(wx, wy));
+					input_report_abs(rmi4_data->input_dev,
+							ABS_MT_TOUCH_MINOR, min(wx, wy));
 #endif
 #ifdef REPORT_2D_Z
-			input_report_abs(rmi4_data->input_dev,
-					ABS_MT_PRESSURE, z);
+					input_report_abs(rmi4_data->input_dev,
+							ABS_MT_PRESSURE, z);
 #endif
+				}
+			}
 
 			input_report_key(rmi4_data->input_dev,
 					BTN_TOUCH, 1);
-
-			input_sync(rmi4_data->input_dev);
 
 			touch_count++;
 			break;
@@ -866,6 +984,10 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 				"Large object detected\n");
 			break;
 		default:
+			/* Reset finger state on release */
+			if (finger < F12_FINGERS_TO_SUPPORT)
+				rmi4_data->finger_state[finger].is_down = false;
+
 			input_mt_slot(rmi4_data->input_dev, finger);
 			input_report_key(rmi4_data->input_dev,
 					BTN_TOUCH, 0);
@@ -877,6 +999,10 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 			break;
 		}
 	}
+
+	/* Sync all touch events at once (moved outside loop for better batching) */
+	if (touch_count > 0)
+		input_sync(rmi4_data->input_dev);
 
 	if (touch_count == 0) {
 		input_report_key(rmi4_data->input_dev,

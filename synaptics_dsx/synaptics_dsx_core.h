@@ -83,6 +83,13 @@
 
 #define F12_FINGERS_TO_SUPPORT 10
 #define F12_NO_OBJECT_STATUS 0x00
+
+/* Trembling tolerance thresholds for movement filtering */
+#define TREMBLING_TOLERANCE_DEFAULT 26
+#define TREMBLING_TOLERANCE_LOW_PRESSURE 26
+#define TREMBLING_TOLERANCE_MED_PRESSURE 36
+#define TREMBLING_TOLERANCE_HIGH_PRESSURE 64
+#define TREMBLING_TOLERANCE_MAX 200
 #define F12_FINGER_STATUS 0x01
 #define F12_STYLUS_STATUS 0x02
 #define F12_PALM_STATUS 0x03
@@ -141,6 +148,20 @@ enum {
 };
 
 struct synaptics_rmi4_data;
+
+/*
+ * struct synaptics_finger_state - per-finger tracking for trembling filter
+ * @last_x: last reported x coordinate
+ * @last_y: last reported y coordinate
+ * @down_time: timestamp when finger first touched
+ * @is_down: whether finger is currently down
+ */
+struct synaptics_finger_state {
+	int last_x;
+	int last_y;
+	unsigned long down_time;
+	bool is_down;
+};
 
 /*
  * struct synaptics_rmi4_fn_desc - function descriptor fields in PDT entry
@@ -375,6 +396,9 @@ struct synaptics_rmi4_data {
 
 	struct work_struct irq_work;
 	bool   ignore_touch;
+
+	/* Per-finger state tracking for trembling tolerance filtering */
+	struct synaptics_finger_state finger_state[F12_FINGERS_TO_SUPPORT];
 };
 
 struct synaptics_dsx_bus_access {
